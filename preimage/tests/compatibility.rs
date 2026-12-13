@@ -121,6 +121,17 @@ fn assert_finds_only(table: &LookupTable, digest: &str, word: &str, count: usize
     assert_eq!(found_in(&matches), expected, "{digest}");
 }
 
+/// Look `query` up and assert it is a miss: nothing returned, and nothing counted, so a
+/// caller reporting how many matches it is not showing does not invent one.
+fn assert_finds_nothing(table: &LookupTable, query: &str) {
+    let outcome = table.lookup_limited(query, usize::MAX).expect("lookup");
+    assert_eq!(
+        (found_in(&outcome.matches), outcome.total_matches),
+        (Vec::new(), 0),
+        "{query}"
+    );
+}
+
 /// One oracle result as (table label, match) pairs, with the total the tables held.
 fn found_by_table<'a>(result: &HashResult<'a>) -> (Vec<(&'a str, Found)>, usize) {
     match result {
@@ -879,8 +890,7 @@ fn a_32_bit_prefix_finds_every_word_that_starts_with_it_and_no_others() {
     // The gaps either side of the range hold nothing, though both neighbours are a
     // single entry away.
     for gap in ["0643f3e1", "0643f3e3"] {
-        let matches = table.lookup(gap).expect("lookup");
-        assert_eq!(found_in(&matches), Vec::<Found>::new(), "{gap}");
+        assert_finds_nothing(&table, gap);
     }
 }
 
@@ -933,8 +943,7 @@ fn a_four_byte_query_beyond_either_end_of_the_index_finds_nothing() {
     let (_index, table) = fixture_table(SHA256);
 
     for query in ["00000000", "ffffffff"] {
-        let matches = table.lookup(query).expect("lookup");
-        assert_eq!(found_in(&matches), Vec::<Found>::new(), "{query}");
+        assert_finds_nothing(&table, query);
     }
 }
 
@@ -947,19 +956,14 @@ fn a_four_byte_query_beyond_either_end_of_the_index_finds_nothing() {
 fn a_query_longer_than_the_digest_matches_nothing() {
     let (_crc32b_index, crc32b_table) = fixture_table(CRC32B);
     for query in ["a92ed05000000000", "a92ed05000", "a92ed0500000000000"] {
-        let matches = crc32b_table.lookup(query).expect("lookup");
-        assert_eq!(found_in(&matches), Vec::<Found>::new(), "crc32b, {query}");
+        assert_finds_nothing(&crc32b_table, query);
     }
 
     let (_fnv164_index, fnv164_table) = fixture_table(FNV164);
-    let matches = fnv164_table.lookup("a5020ec51c34721700").expect("lookup");
-    assert_eq!(found_in(&matches), Vec::<Found>::new(), "fnv164");
+    assert_finds_nothing(&fnv164_table, "a5020ec51c34721700");
 
     let (_sha256_index, sha256_table) = fixture_table(SHA256);
-    let matches = sha256_table
-        .lookup(&format!("{SHA256_OF_APPLE}00"))
-        .expect("lookup");
-    assert_eq!(found_in(&matches), Vec::<Found>::new(), "sha256");
+    assert_finds_nothing(&sha256_table, &format!("{SHA256_OF_APPLE}00"));
 }
 
 /// What partial has always meant, kept: a query that agrees on the first eight bytes
@@ -1057,8 +1061,7 @@ fn a_query_that_differs_within_the_first_8_bytes_is_a_miss() {
         eight_bytes_with_last_byte_changed,
         full_length_with_eighth_byte_changed,
     ] {
-        let matches = table.lookup(&query).expect("lookup");
-        assert_eq!(found_in(&matches), Vec::<Found>::new(), "{query}");
+        assert_finds_nothing(&table, &query);
     }
 }
 
