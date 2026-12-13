@@ -3,8 +3,8 @@ use std::path::PathBuf;
 use preimage::PreimageOracle;
 use preimage::{
     HashAlgorithm, HashResult, IndexFile, Lm, LookupMatch, LookupTable, Md5, Md5Md5, MySql41, Ntlm,
-    Sha1, Sha256, Whirlpool, ADLER32, CRC32, CRC32B, CRC32C, FNV132, FNV1A32, JOAAT, LM, MD5,
-    MD5MD5, MYSQL41, NTLM, SHA1, SHA256, WHIRLPOOL,
+    Sha1, Sha256, Whirlpool, ADLER32, CRC32, CRC32B, CRC32C, FNV132, FNV164, FNV1A32, FNV1A64,
+    JOAAT, LM, MD5, MD5MD5, MYSQL41, NTLM, SHA1, SHA256, WHIRLPOOL,
 };
 use tempfile::NamedTempFile;
 
@@ -622,15 +622,22 @@ fn test_empty_word_in_wordlist_cracks_to_empty_plaintext() {
 // Short queries: hash prefixes and complete short digests
 // ============================================================
 //
-// A query does not have to be a whole digest. A truncated hash finds every word whose
-// digest starts with it, and the CLI prints the full recomputed digest beside each
-// one. Such a hit is reported as partial: the query confirms only the bytes it gave.
+// A query does not have to be a whole digest. Against any one table, a word is:
+//
+// * a full match when the query is the word's whole digest;
+// * a partial match when the query is not its whole digest but agrees with it on every
+//   byte the index compares -- the first eight, or all of the query if it is shorter.
+//   For a truncated hash that means the query is a prefix of the digest, and the CLI
+//   prints the full digest beside the word. For a full-length query it means a near
+//   miss sharing the first eight bytes, which LM's independent halves make common;
+// * no match when the query is longer than the table's digest, since it cannot be one.
 //
 // The shortest query accepted is four bytes (eight hex characters). That is the length
 // of the shortest digests `allthehashes` provides -- Adler-32, the CRC-32 variants, the
 // 32-bit FNVs and Joaat -- so those can be looked up whole (issue #3), and it is short
 // enough that a 32-bit prefix of a longer hash is usable. A floor is still needed: a one-
-// or two-byte query would select a large fraction of the index.
+// or two-byte query would select a large fraction of the index. Queries are whole bytes,
+// so an odd number of hex characters is refused.
 //
 // A four-byte query is ambiguous. It is both a complete CRC-32 and the first four bytes
 // of a SHA-256, and nothing in the input says which, so it is looked up as both.
@@ -743,7 +750,7 @@ fn a_query_shorter_than_four_bytes_is_refused() {
 /// The whole digest of a four-byte algorithm is a full match: every byte of it was
 /// given and every byte agrees. The expected digest is written out rather than
 /// computed, so the test also says what a user would actually paste.
-fn assert_complete_short_digest_is_a_full_match(
+fn assert_complete_digest_is_a_full_match(
     algorithm: &'static dyn HashAlgorithm,
     digest_of_apple: &str,
 ) {
@@ -767,37 +774,278 @@ fn assert_complete_short_digest_is_a_full_match(
 
 #[test]
 fn complete_adler32_digest_is_a_full_match() {
-    assert_complete_short_digest_is_a_full_match(ADLER32, "06370213");
+    assert_complete_digest_is_a_full_match(ADLER32, "06370213");
 }
 
 #[test]
 fn complete_crc32_digest_is_a_full_match() {
-    assert_complete_short_digest_is_a_full_match(CRC32, "2536fe7d");
+    assert_complete_digest_is_a_full_match(CRC32, "2536fe7d");
 }
 
 #[test]
 fn complete_crc32b_digest_is_a_full_match() {
-    assert_complete_short_digest_is_a_full_match(CRC32B, "a92ed050");
+    assert_complete_digest_is_a_full_match(CRC32B, "a92ed050");
 }
 
 #[test]
 fn complete_crc32c_digest_is_a_full_match() {
-    assert_complete_short_digest_is_a_full_match(CRC32C, "95cb3a6a");
+    assert_complete_digest_is_a_full_match(CRC32C, "95cb3a6a");
 }
 
 #[test]
 fn complete_fnv132_digest_is_a_full_match() {
-    assert_complete_short_digest_is_a_full_match(FNV132, "04010657");
+    assert_complete_digest_is_a_full_match(FNV132, "04010657");
 }
 
 #[test]
 fn complete_fnv1a32_digest_is_a_full_match() {
-    assert_complete_short_digest_is_a_full_match(FNV1A32, "10bc2abf");
+    assert_complete_digest_is_a_full_match(FNV1A32, "10bc2abf");
 }
 
 #[test]
 fn complete_joaat_digest_is_a_full_match() {
-    assert_complete_short_digest_is_a_full_match(JOAAT, "88f08ef3");
+    assert_complete_digest_is_a_full_match(JOAAT, "88f08ef3");
+}
+
+/// Eight-byte digests fill the stored prefix exactly, so they have always worked. They
+/// are the boundary between digests the index pads and digests it truncates, and must
+/// keep working whatever is done for the shorter ones.
+#[test]
+fn complete_fnv164_digest_is_a_full_match() {
+    assert_complete_digest_is_a_full_match(FNV164, "a5020ec51c347217");
+}
+
+#[test]
+fn complete_fnv1a64_digest_is_a_full_match() {
+    assert_complete_digest_is_a_full_match(FNV1A64, "f74a62a458befdbf");
+}
+
+/// Every length from the floor to the whole digest, so that neither a query shorter
+/// than the stored prefix, nor one between it and the digest's length, is a special
+/// case that happens to work only at the lengths tested above.
+#[test]
+fn every_sha256_prefix_from_4_to_32_bytes_finds_the_word() {
+    let (_index, table) = fixture_table(SHA256);
+
+    for length in 4..=32 {
+        let query = &SHA256_OF_APPLE[..length * 2];
+
+        let matches = table.lookup(query).expect("lookup");
+
+        let expected = if length == 32 {
+            Found::full("apple", SHA256_OF_APPLE)
+        } else {
+            Found::partial("apple", SHA256_OF_APPLE)
+        };
+        assert_eq!(found_in(&matches), vec![expected], "{length}-byte prefix");
+    }
+}
+
+/// Words made for this: three whose SHA-256s share their first four bytes and differ
+/// after, and two neighbours that share only the first three. Found by hashing 2^25
+/// candidates and sorting.
+const BELOW_THE_PREFIX_RANGE: &str = "prefix-range-32281983"; // 0643f3b6...
+const IN_THE_PREFIX_RANGE: [(&str, &str); 3] = [
+    (
+        "prefix-range-14364094",
+        "0643f3e23b7f86198ab2510bf17ca2d88510137ec50c194b0b13b49122262759",
+    ),
+    (
+        "prefix-range-24660407",
+        "0643f3e2e05babcd63b0b39c30077b3e13fdce39c7212272fd983510c712f276",
+    ),
+    (
+        "prefix-range-20320765",
+        "0643f3e2ec6374215db4f4a083a1f971f062b41641d9ba7eefee8fd82c4f32f4",
+    ),
+];
+const ABOVE_THE_PREFIX_RANGE: &str = "prefix-range-24133534"; // 0643f3e4...
+const SHARED_PREFIX: &str = "0643f3e2";
+
+/// A SHA-256 table over `words`, written one per line in the order given.
+fn sha256_table_over(words: &[&str]) -> (NamedTempFile, NamedTempFile, LookupTable) {
+    use std::io::Write;
+
+    let mut wordlist = NamedTempFile::new().expect("temp file");
+    for word in words {
+        writeln!(wordlist, "{word}").expect("write");
+    }
+    wordlist.flush().expect("flush");
+    let index = build_sorted_index(&Sha256, wordlist.path());
+    let table = IndexFile::open(index.path())
+        .into_lookup_table(SHA256, wordlist.path())
+        .expect("open");
+    (wordlist, index, table)
+}
+
+/// The order of matches within a range is not part of the contract, so compare them
+/// sorted.
+fn sorted(mut found: Vec<Found>) -> Vec<Found> {
+    found.sort_by(|left, right| left.recomputed_hash.cmp(&right.recomputed_hash));
+    found
+}
+
+fn in_the_prefix_range_found() -> Vec<Found> {
+    sorted(
+        IN_THE_PREFIX_RANGE
+            .iter()
+            .map(|(word, digest)| Found::partial(word, digest))
+            .collect(),
+    )
+}
+
+/// A prefix shorter than the stored eight bytes spans entries with different stored
+/// prefixes. All of them must come back, and nothing either side: the neighbours agree
+/// on three of the four bytes, so a search that stops at the wrong byte includes them.
+#[test]
+fn a_32_bit_prefix_finds_every_word_that_starts_with_it_and_no_others() {
+    for (word, digest) in IN_THE_PREFIX_RANGE {
+        assert_eq!(
+            hex::encode(Sha256.hash(word.as_bytes()).expect("hash")),
+            digest,
+            "test premise: SHA-256({word:?})"
+        );
+    }
+    assert!(
+        hex::encode(
+            Sha256
+                .hash(BELOW_THE_PREFIX_RANGE.as_bytes())
+                .expect("hash")
+        )
+        .starts_with("0643f3b6"),
+        "test premise: the lower neighbour shares three bytes"
+    );
+    assert!(
+        hex::encode(
+            Sha256
+                .hash(ABOVE_THE_PREFIX_RANGE.as_bytes())
+                .expect("hash")
+        )
+        .starts_with("0643f3e4"),
+        "test premise: the upper neighbour shares three bytes"
+    );
+
+    // Scrambled, so the wordlist's order is not the index's.
+    let (_wordlist, _index, table) = sha256_table_over(&[
+        IN_THE_PREFIX_RANGE[2].0,
+        ABOVE_THE_PREFIX_RANGE,
+        IN_THE_PREFIX_RANGE[0].0,
+        BELOW_THE_PREFIX_RANGE,
+        IN_THE_PREFIX_RANGE[1].0,
+    ]);
+
+    let matches = table.lookup(SHARED_PREFIX).expect("lookup");
+    assert_eq!(sorted(found_in(&matches)), in_the_prefix_range_found());
+
+    // The gaps either side of the range hold nothing, though both neighbours are a
+    // single entry away.
+    for gap in ["0643f3e1", "0643f3e3"] {
+        let matches = table.lookup(gap).expect("lookup");
+        assert_eq!(found_in(&matches), Vec::<Found>::new(), "{gap}");
+    }
+}
+
+/// The same range when it is the whole index, so it starts at the first entry and ends
+/// at the last: the edges a range search is most likely to get wrong by one.
+#[test]
+fn a_32_bit_prefix_range_that_is_the_whole_index_is_found_whole() {
+    let words: Vec<&str> = IN_THE_PREFIX_RANGE.iter().map(|(word, _)| *word).collect();
+    let (_wordlist, _index, table) = sha256_table_over(&words);
+
+    let matches = table.lookup(SHARED_PREFIX).expect("lookup");
+
+    assert_eq!(sorted(found_in(&matches)), in_the_prefix_range_found());
+}
+
+/// The per-lookup limit caps what a prefix range retains, as it does a collision block,
+/// and the total still counts the whole range.
+#[test]
+fn a_prefix_range_larger_than_the_limit_is_capped_and_counted() {
+    let (_wordlist, _index, table) = sha256_table_over(&[
+        IN_THE_PREFIX_RANGE[0].0,
+        IN_THE_PREFIX_RANGE[1].0,
+        IN_THE_PREFIX_RANGE[2].0,
+        BELOW_THE_PREFIX_RANGE,
+        ABOVE_THE_PREFIX_RANGE,
+    ]);
+
+    let outcome = table.lookup_limited(SHARED_PREFIX, 2).expect("lookup");
+
+    assert_eq!(outcome.total_matches, 3);
+    let retained = sorted(found_in(&outcome.matches));
+    assert_eq!(retained.len(), 2);
+    assert_ne!(retained[0], retained[1]);
+    let in_range = in_the_prefix_range_found();
+    for found in &retained {
+        assert!(
+            in_range.contains(found),
+            "{found:?} is not one of the words in the range"
+        );
+    }
+}
+
+/// Four-byte queries that sort before the first entry and after the last find nothing,
+/// rather than reading off either end of the index.
+#[test]
+fn a_four_byte_query_beyond_either_end_of_the_index_finds_nothing() {
+    let (_index, table) = fixture_table(SHA256);
+
+    for query in ["00000000", "ffffffff"] {
+        let matches = table.lookup(query).expect("lookup");
+        assert_eq!(found_in(&matches), Vec::<Found>::new(), "{query}");
+    }
+}
+
+/// The index stores a four-byte digest zero-padded to eight bytes. A query that is the
+/// digest followed by zeros finds that entry by its stored bytes, but it is not the
+/// digest -- and a query longer than a SHA-256 is not a SHA-256 either.
+#[test]
+fn a_query_longer_than_the_digest_matches_nothing() {
+    let (_crc32b_index, crc32b_table) = fixture_table(CRC32B);
+    for query in ["a92ed05000000000", "a92ed05000", "a92ed0500000000000"] {
+        let matches = crc32b_table.lookup(query).expect("lookup");
+        assert_eq!(found_in(&matches), Vec::<Found>::new(), "crc32b, {query}");
+    }
+
+    let (_sha256_index, sha256_table) = fixture_table(SHA256);
+    let matches = sha256_table
+        .lookup(&format!("{SHA256_OF_APPLE}00"))
+        .expect("lookup");
+    assert_eq!(found_in(&matches), Vec::<Found>::new(), "sha256");
+}
+
+/// What partial has always meant, kept: a query that agrees on the first eight bytes
+/// and then disagrees is still reported, as a near miss with the real digest beside it.
+#[test]
+fn a_query_that_agrees_on_the_first_8_bytes_and_then_differs_is_partial() {
+    let (_index, table) = fixture_table(SHA256);
+    let full_length_with_last_byte_changed = format!("{}1c", &SHA256_OF_APPLE[..62]);
+    let twelve_bytes_with_last_byte_changed = format!("{}fd", &SHA256_OF_APPLE[..22]);
+
+    for query in [
+        full_length_with_last_byte_changed,
+        twelve_bytes_with_last_byte_changed,
+    ] {
+        let matches = table.lookup(&query).expect("lookup");
+        assert_eq!(
+            found_in(&matches),
+            vec![Found::partial("apple", SHA256_OF_APPLE)],
+            "{query}"
+        );
+    }
+}
+
+/// Above the floor, an odd number of hex characters is still refused, rather than
+/// matched as a prefix ending in half a byte.
+#[test]
+fn an_odd_length_query_is_refused() {
+    let (_index, table) = fixture_table(SHA256);
+
+    let Err(err) = table.lookup(&SHA256_OF_APPLE[..9]) else {
+        panic!("a nine-hex-character query must be refused");
+    };
+
+    assert_eq!(format!("{err:#}"), "hash hex string has odd length");
 }
 
 /// One four-byte query, two genuine answers: the complete CRC-32 of one word and the
