@@ -26,6 +26,18 @@ const WORDS_IN_FIXTURE: u64 = 224;
 /// Entries in the `ZzZz` collision block of the committed PHP-built indexes.
 const ZZZZ_COLLISION_BLOCK: usize = 216;
 
+/// Every distinct word in `tests/test_data/words.txt`, with how many times it appears.
+const FIXTURE_WORD_COUNTS: [(&str, usize); 8] = [
+    ("ZzZz", ZZZZ_COLLISION_BLOCK),
+    ("grape", 2),
+    ("zρπΣ", 1),
+    ("orange", 1),
+    ("gr33ce!", 1),
+    ("fruit", 1),
+    ("banana", 1),
+    ("apple", 1),
+];
+
 fn build_sort_verify(algorithm: &dyn HashAlgorithm) -> NamedTempFile {
     let words = test_words_path();
     let temp = NamedTempFile::new().expect("temp file");
@@ -52,26 +64,81 @@ fn build_sort_verify(algorithm: &dyn HashAlgorithm) -> NamedTempFile {
     temp
 }
 
-/// Extract all Full-match plaintexts from a lookup result as byte slices.
-fn full_match_plaintexts(matches: &[LookupMatch]) -> Vec<&[u8]> {
-    matches
-        .iter()
-        .filter(|m| m.is_full())
-        .map(|m| m.plaintext())
-        .collect()
+/// A match reduced to the fields these tests pin down, so a whole result is compared
+/// with one `assert_eq!` and a failure prints all of it.
+#[derive(Debug, PartialEq)]
+struct Found {
+    plaintext: String,
+    is_full: bool,
+    recomputed_hash: String,
 }
 
-/// Assert that plaintexts contains a specific word (as bytes).
-fn assert_contains_word(plaintexts: &[&[u8]], word: &[u8], context: &str) {
-    assert!(
-        plaintexts.contains(&word),
-        "{context}: expected to find {:?}, got: {:?}",
-        String::from_utf8_lossy(word),
-        plaintexts
-            .iter()
-            .map(|p| String::from_utf8_lossy(p))
-            .collect::<Vec<_>>()
-    );
+impl Found {
+    fn full(plaintext: &str, recomputed_hash: &str) -> Self {
+        Self {
+            plaintext: plaintext.to_string(),
+            is_full: true,
+            recomputed_hash: recomputed_hash.to_string(),
+        }
+    }
+
+    fn partial(plaintext: &str, recomputed_hash: &str) -> Self {
+        Self {
+            plaintext: plaintext.to_string(),
+            is_full: false,
+            recomputed_hash: recomputed_hash.to_string(),
+        }
+    }
+
+    fn from_match(lookup_match: &LookupMatch) -> Self {
+        Self {
+            plaintext: lookup_match.plaintext_lossy().into_owned(),
+            is_full: lookup_match.is_full(),
+            recomputed_hash: hex::encode(lookup_match.recomputed_hash()),
+        }
+    }
+}
+
+fn found_in(matches: &[LookupMatch]) -> Vec<Found> {
+    matches.iter().map(Found::from_match).collect()
+}
+
+/// A sorted index over the fixture, opened for lookup. The index file is returned too,
+/// so it outlives the table built on it.
+fn fixture_table(algorithm: &'static dyn HashAlgorithm) -> (NamedTempFile, LookupTable) {
+    let index = build_sort_verify(algorithm);
+    let table = IndexFile::open(index.path())
+        .into_lookup_table(algorithm, &test_words_path())
+        .expect("open");
+    (index, table)
+}
+
+/// Look `digest` up and assert the result is exactly `count` full matches of `word`,
+/// and nothing else: no fewer, no more, no partial matches alongside.
+fn assert_finds_only(table: &LookupTable, digest: &str, word: &str, count: usize) {
+    let matches = table.lookup(digest).expect("lookup");
+    let expected: Vec<Found> = (0..count).map(|_| Found::full(word, digest)).collect();
+    assert_eq!(found_in(&matches), expected, "{digest}");
+}
+
+/// One oracle result as (table label, match) pairs, with the total the tables held.
+fn found_by_table<'a>(result: &HashResult<'a>) -> (Vec<(&'a str, Found)>, usize) {
+    match result {
+        HashResult::Lookup {
+            matches,
+            total_matches,
+            ..
+        } => (
+            matches
+                .iter()
+                .map(|m| (m.table_label, Found::from_match(&m.lookup_match)))
+                .collect(),
+            *total_matches,
+        ),
+        HashResult::InvalidFormat { input } => {
+            panic!("{input:?} was rejected as InvalidFormat, but should have been looked up")
+        }
+    }
 }
 
 // ============================================================
@@ -90,57 +157,25 @@ fn test_crack_against_php_md5_index() {
         .into_lookup_table(MD5, &words)
         .expect("open PHP md5 index");
 
-    // MD5("apple") = 1f3870be274f6c49b3e31a0c6728957f
-    let matches = table
-        .lookup("1f3870be274f6c49b3e31a0c6728957f")
-        .expect("lookup");
-    let plaintexts = full_match_plaintexts(&matches);
-    assert_contains_word(&plaintexts, b"apple", "PHP md5 index");
+    // MD5("apple")
+    assert_finds_only(&table, "1f3870be274f6c49b3e31a0c6728957f", "apple", 1);
+    // MD5("banana")
+    assert_finds_only(&table, "72b302bf297a228a75730123efef7c41", "banana", 1);
+    // MD5("orange")
+    assert_finds_only(&table, "fe01d67a002dfa0f3ac084298142eccd", "orange", 1);
+    // MD5("fruit")
+    assert_finds_only(&table, "e0deff349b2c61f5f796ccaa344a4930", "fruit", 1);
+    // MD5("grape"), which the fixture lists twice
+    assert_finds_only(&table, "b781cbb29054db12f88f08c6e161c199", "grape", 2);
 
-    // MD5("banana") = 72b302bf297a228a75730123efef7c41
-    let matches = table
-        .lookup("72b302bf297a228a75730123efef7c41")
-        .expect("lookup");
-    let plaintexts = full_match_plaintexts(&matches);
-    assert_contains_word(&plaintexts, b"banana", "PHP md5 index");
-
-    // MD5("orange") = fe01d67a002dfa0f3ac084298142eccd
-    let matches = table
-        .lookup("fe01d67a002dfa0f3ac084298142eccd")
-        .expect("lookup");
-    let plaintexts = full_match_plaintexts(&matches);
-    assert_contains_word(&plaintexts, b"orange", "PHP md5 index");
-
-    // MD5("fruit") = e0deff349b2c61f5f796ccaa344a4930
-    let matches = table
-        .lookup("e0deff349b2c61f5f796ccaa344a4930")
-        .expect("lookup");
-    let plaintexts = full_match_plaintexts(&matches);
-    assert_contains_word(&plaintexts, b"fruit", "PHP md5 index");
-
-    // MD5("grape") = b781cbb29054db12f88f08c6e161c199
-    let matches = table
-        .lookup("b781cbb29054db12f88f08c6e161c199")
-        .expect("lookup");
-    let plaintexts = full_match_plaintexts(&matches);
-    assert_contains_word(&plaintexts, b"grape", "PHP md5 index");
-
-    // MD5("ZzZz") = 0ad6b8c945189cf69fbb9850c4f8aa37
-    // Large collision block — 216 identical entries
-    let matches = table
-        .lookup("0ad6b8c945189cf69fbb9850c4f8aa37")
-        .expect("lookup");
-    let plaintexts = full_match_plaintexts(&matches);
-    assert_eq!(
-        plaintexts.len(),
+    // MD5("ZzZz"): a large collision block of 216 identical entries, all of which must
+    // come back. This was `>= 200`, which tolerates losing up to sixteen entries --
+    // exactly the silent partial walk a truncated index or a dropped candidate produces.
+    assert_finds_only(
+        &table,
+        "0ad6b8c945189cf69fbb9850c4f8aa37",
+        "ZzZz",
         ZZZZ_COLLISION_BLOCK,
-        "the whole 'ZzZz' collision block must come back from the PHP md5 index. This was \
-         `>= 200`, which tolerates losing up to sixteen entries -- exactly the silent \
-         partial walk a truncated index or a dropped candidate produces."
-    );
-    assert!(
-        plaintexts.iter().all(|p| *p == b"ZzZz"),
-        "all collision block matches should be 'ZzZz'"
     );
 
     // Not in wordlist
@@ -158,32 +193,30 @@ fn test_crack_against_php_sha1_index() {
         .into_lookup_table(SHA1, &words)
         .expect("open PHP sha1 index");
 
-    // SHA1("apple") = d0be2dc421be4fcd0172e5afceea3970e2f3d940
-    let matches = table
-        .lookup("d0be2dc421be4fcd0172e5afceea3970e2f3d940")
-        .expect("lookup");
-    let plaintexts = full_match_plaintexts(&matches);
-    assert_contains_word(&plaintexts, b"apple", "PHP sha1 index");
-
-    // SHA1("banana") = 250e77f12a5ab6972a0895d290c4792f0a326ea8
-    let matches = table
-        .lookup("250e77f12a5ab6972a0895d290c4792f0a326ea8")
-        .expect("lookup");
-    let plaintexts = full_match_plaintexts(&matches);
-    assert_contains_word(&plaintexts, b"banana", "PHP sha1 index");
-
-    // SHA1("orange") = ef0ebbb77298e1fbd81f756a4efc35b977c93dae
-    let matches = table
-        .lookup("ef0ebbb77298e1fbd81f756a4efc35b977c93dae")
-        .expect("lookup");
-    let plaintexts = full_match_plaintexts(&matches);
-    assert_contains_word(&plaintexts, b"orange", "PHP sha1 index");
-
+    // SHA1("apple")
+    assert_finds_only(
+        &table,
+        "d0be2dc421be4fcd0172e5afceea3970e2f3d940",
+        "apple",
+        1,
+    );
+    // SHA1("banana")
+    assert_finds_only(
+        &table,
+        "250e77f12a5ab6972a0895d290c4792f0a326ea8",
+        "banana",
+        1,
+    );
+    // SHA1("orange")
+    assert_finds_only(
+        &table,
+        "ef0ebbb77298e1fbd81f756a4efc35b977c93dae",
+        "orange",
+        1,
+    );
     // SHA1("gr33ce!")
     let gr33ce_hash = hex::encode(Sha1.hash(b"gr33ce!").expect("hash"));
-    let matches = table.lookup(&gr33ce_hash).expect("lookup");
-    let plaintexts = full_match_plaintexts(&matches);
-    assert_contains_word(&plaintexts, b"gr33ce!", "PHP sha1 index");
+    assert_finds_only(&table, &gr33ce_hash, "gr33ce!", 1);
 }
 
 #[test]
@@ -194,29 +227,16 @@ fn test_crack_against_php_ntlm_index() {
         .into_lookup_table(NTLM, &words)
         .expect("open PHP NTLM index");
 
-    // NTLM("apple") = 5ebe7dfa074da8ee8aef1faa2bbde876
-    let matches = table
-        .lookup("5ebe7dfa074da8ee8aef1faa2bbde876")
-        .expect("lookup");
-    let plaintexts = full_match_plaintexts(&matches);
-    assert_contains_word(&plaintexts, b"apple", "PHP NTLM index");
-
-    // NTLM("banana") = af5432a79b941528fa7fac9e7e391651
-    let matches = table
-        .lookup("af5432a79b941528fa7fac9e7e391651")
-        .expect("lookup");
-    let plaintexts = full_match_plaintexts(&matches);
-    assert_contains_word(&plaintexts, b"banana", "PHP NTLM index");
-
-    // NTLM("ZzZz") = 5cf4a2416fbd803b86291fb31a3deb1d — collision block
-    let matches = table
-        .lookup("5cf4a2416fbd803b86291fb31a3deb1d")
-        .expect("lookup");
-    let plaintexts = full_match_plaintexts(&matches);
-    assert!(
-        plaintexts.len() >= 200,
-        "should crack many 'ZzZz' entries from PHP NTLM index (got {})",
-        plaintexts.len()
+    // NTLM("apple")
+    assert_finds_only(&table, "5ebe7dfa074da8ee8aef1faa2bbde876", "apple", 1);
+    // NTLM("banana")
+    assert_finds_only(&table, "af5432a79b941528fa7fac9e7e391651", "banana", 1);
+    // NTLM("ZzZz"): the whole collision block, as for MD5. This was `>= 200`.
+    assert_finds_only(
+        &table,
+        "5cf4a2416fbd803b86291fb31a3deb1d",
+        "ZzZz",
+        ZZZZ_COLLISION_BLOCK,
     );
 }
 
@@ -240,129 +260,92 @@ fn test_rust_checker_validates_php_sorted_index() {
 // Per-algorithm end-to-end tests (Rust creates + sorts + looks up)
 // ============================================================
 
+/// Every word in the fixture is found by its full hash: exactly as many full matches as
+/// the fixture has copies of it, and nothing else. Between them the words land at both
+/// ends of each sorted index and in its largest collision block.
+#[test]
+fn every_fixture_word_is_found_by_its_full_hash() {
+    let fixture = std::fs::read_to_string(test_words_path()).expect("read fixture");
+    for (word, count) in FIXTURE_WORD_COUNTS {
+        assert_eq!(
+            fixture.lines().filter(|line| *line == word).count(),
+            count,
+            "test premise: {word:?} appears {count} times in the fixture"
+        );
+    }
+    assert_eq!(
+        FIXTURE_WORD_COUNTS
+            .iter()
+            .map(|(_, count)| *count as u64)
+            .sum::<u64>(),
+        WORDS_IN_FIXTURE,
+        "test premise: these are all the words in the fixture"
+    );
+
+    for algorithm in [MD5, SHA1, SHA256, NTLM, LM, WHIRLPOOL, FNV164] {
+        let (_index, table) = fixture_table(algorithm);
+        for (word, count) in FIXTURE_WORD_COUNTS {
+            let digest = hex::encode(algorithm.hash(word.as_bytes()).expect("hash"));
+            assert_finds_only(&table, &digest, word, count);
+        }
+    }
+}
+
 #[test]
 fn test_md5_end_to_end() {
-    let words = test_words_path();
-    let temp = build_sort_verify(&Md5);
-    let table = IndexFile::open(temp.path())
-        .into_lookup_table(MD5, &words)
-        .expect("open");
-
-    let matches = table
-        .lookup("1f3870be274f6c49b3e31a0c6728957f")
-        .expect("lookup");
-    let plaintexts = full_match_plaintexts(&matches);
-    assert_eq!(plaintexts, vec![b"apple".as_slice()]);
+    let (_index, table) = fixture_table(MD5);
+    assert_finds_only(&table, "1f3870be274f6c49b3e31a0c6728957f", "apple", 1);
 }
 
 #[test]
 fn test_sha1_end_to_end() {
-    let words = test_words_path();
-    let temp = build_sort_verify(&Sha1);
-    let table = IndexFile::open(temp.path())
-        .into_lookup_table(SHA1, &words)
-        .expect("open");
-
-    let matches = table
-        .lookup("d0be2dc421be4fcd0172e5afceea3970e2f3d940")
-        .expect("lookup");
-    let plaintexts = full_match_plaintexts(&matches);
-    assert_eq!(plaintexts, vec![b"apple".as_slice()]);
+    let (_index, table) = fixture_table(SHA1);
+    assert_finds_only(
+        &table,
+        "d0be2dc421be4fcd0172e5afceea3970e2f3d940",
+        "apple",
+        1,
+    );
 }
 
 #[test]
 fn test_sha256_end_to_end() {
-    let words = test_words_path();
-    let temp = build_sort_verify(&Sha256);
-    let table = IndexFile::open(temp.path())
-        .into_lookup_table(SHA256, &words)
-        .expect("open");
-
-    let matches = table
-        .lookup("3a7bd3e2360a3d29eea436fcfb7e44c735d117c42d1c1835420b6b9942dd4f1b")
-        .expect("lookup");
-    let plaintexts = full_match_plaintexts(&matches);
-    assert_eq!(plaintexts, vec![b"apple".as_slice()]);
+    let (_index, table) = fixture_table(SHA256);
+    assert_finds_only(&table, SHA256_OF_APPLE, "apple", 1);
 }
 
 #[test]
 fn test_ntlm_end_to_end() {
-    let words = test_words_path();
-    let temp = build_sort_verify(&Ntlm);
-    let table = IndexFile::open(temp.path())
-        .into_lookup_table(NTLM, &words)
-        .expect("open");
-
-    let matches = table
-        .lookup("5ebe7dfa074da8ee8aef1faa2bbde876")
-        .expect("lookup");
-    let plaintexts = full_match_plaintexts(&matches);
-    assert_contains_word(&plaintexts, b"apple", "Rust NTLM");
+    let (_index, table) = fixture_table(NTLM);
+    assert_finds_only(&table, "5ebe7dfa074da8ee8aef1faa2bbde876", "apple", 1);
 }
 
 #[test]
 fn test_lm_end_to_end() {
-    let words = test_words_path();
-    let temp = build_sort_verify(&Lm);
-    let table = IndexFile::open(temp.path())
-        .into_lookup_table(LM, &words)
-        .expect("open");
-
+    let (_index, table) = fixture_table(LM);
     let expected_hash = hex::encode(Lm.hash(b"apple").expect("hash"));
-    let matches = table.lookup(&expected_hash).expect("lookup");
-    let plaintexts = full_match_plaintexts(&matches);
-    assert!(!plaintexts.is_empty(), "should find 'apple' via LM lookup");
+    assert_finds_only(&table, &expected_hash, "apple", 1);
 }
 
 #[test]
 fn test_md5md5_end_to_end() {
-    let words = test_words_path();
-    let temp = build_sort_verify(&Md5Md5);
-    let table = IndexFile::open(temp.path())
-        .into_lookup_table(MD5MD5, &words)
-        .expect("open");
-
+    let (_index, table) = fixture_table(MD5MD5);
     let expected_hash = hex::encode(Md5Md5.hash(b"apple").expect("hash"));
-    let matches = table.lookup(&expected_hash).expect("lookup");
-    let plaintexts = full_match_plaintexts(&matches);
-    assert!(
-        !plaintexts.is_empty(),
-        "should find 'apple' via md5(md5) lookup"
-    );
+    assert_finds_only(&table, &expected_hash, "apple", 1);
 }
 
 #[test]
 fn test_mysql41_end_to_end() {
-    let words = test_words_path();
-    let temp = build_sort_verify(&MySql41);
-    let table = IndexFile::open(temp.path())
-        .into_lookup_table(MYSQL41, &words)
-        .expect("open");
-
+    let (_index, table) = fixture_table(MYSQL41);
     let expected_hash = hex::encode(MySql41.hash(b"apple").expect("hash"));
-    let matches = table.lookup(&expected_hash).expect("lookup");
-    let plaintexts = full_match_plaintexts(&matches);
-    assert!(
-        !plaintexts.is_empty(),
-        "should find 'apple' via MySQL4.1+ lookup"
-    );
+    assert_finds_only(&table, &expected_hash, "apple", 1);
 }
 
 #[test]
 fn test_whirlpool_end_to_end() {
-    let words = test_words_path();
-    let temp = build_sort_verify(&Whirlpool);
-    let table = IndexFile::open(temp.path())
-        .into_lookup_table(WHIRLPOOL, &words)
-        .expect("open");
-
+    let (_index, table) = fixture_table(WHIRLPOOL);
     let expected_hash = hex::encode(Whirlpool.hash(b"apple").expect("hash"));
-    let matches = table.lookup(&expected_hash).expect("lookup");
-    let plaintexts = full_match_plaintexts(&matches);
-    assert!(
-        !plaintexts.is_empty(),
-        "should find 'apple' via whirlpool lookup"
-    );
+    assert_finds_only(&table, &expected_hash, "apple", 1);
 }
 
 // ============================================================
@@ -389,29 +372,15 @@ fn test_oracle_multi_algorithm() {
     let results = oracle.crack(&[&md5_hash, &sha1_hash], false).expect("crack");
     assert_eq!(results.len(), 2);
 
-    let HashResult::Lookup {
-        matches: matches_0, ..
-    } = &results[0]
-    else {
-        panic!("expected Lookup variant for MD5 hash");
-    };
-    let full_0: Vec<_> = matches_0
-        .iter()
-        .filter(|m| m.lookup_match.is_full())
-        .collect();
-    assert!(!full_0.is_empty(), "MD5 banana should be found");
-
-    let HashResult::Lookup {
-        matches: matches_1, ..
-    } = &results[1]
-    else {
-        panic!("expected Lookup variant for SHA1 hash");
-    };
-    let full_1: Vec<_> = matches_1
-        .iter()
-        .filter(|m| m.lookup_match.is_full())
-        .collect();
-    assert!(!full_1.is_empty(), "SHA1 banana should be found");
+    // Each hash is answered by its own table, and only by it.
+    assert_eq!(
+        found_by_table(&results[0]),
+        (vec![("md5", Found::full("banana", &md5_hash))], 1)
+    );
+    assert_eq!(
+        found_by_table(&results[1]),
+        (vec![("sha1", Found::full("banana", &sha1_hash))], 1)
+    );
 }
 
 // ============================================================
@@ -420,21 +389,14 @@ fn test_oracle_multi_algorithm() {
 
 #[test]
 fn test_duplicate_hash_prefix_collision_block() {
-    let words = test_words_path();
-    let temp = build_sort_verify(&Md5);
-    let table = IndexFile::open(temp.path())
-        .into_lookup_table(MD5, &words)
-        .expect("open");
+    let (_index, table) = fixture_table(MD5);
 
+    // The whole 'ZzZz' collision block must come back, every entry a full match, found
+    // from the first entry of the block. This was `>= 200`, which tolerates losing up to
+    // sixteen entries, and then counted only full matches, which tolerates stray partial
+    // ones.
     let zzzz_hash = hex::encode(Md5.hash(b"ZzZz").expect("hash"));
-    let matches = table.lookup(&zzzz_hash).expect("lookup");
-    let full: Vec<_> = matches.iter().filter(|m| m.is_full()).collect();
-    assert_eq!(
-        full.len(),
-        ZZZZ_COLLISION_BLOCK,
-        "the whole 'ZzZz' collision block must come back. This was `>= 200`, which \
-         tolerates losing up to sixteen entries."
-    );
+    assert_finds_only(&table, &zzzz_hash, "ZzZz", ZZZZ_COLLISION_BLOCK);
 }
 
 /// CrackStation's production NTLM index was built by PHP versions that had a bug:
@@ -549,22 +511,17 @@ fn test_oracle_batch_survives_poisoned_ntlm_entry() {
 
     assert_eq!(results.len(), 3);
 
-    match &results[0] {
-        HashResult::Lookup { matches, .. } => {
-            assert_eq!(matches.len(), 1);
-            assert_eq!(matches[0].lookup_match.plaintext(), b"hello");
-        }
-        _ => panic!("expected a Lookup for the valid hash"),
-    }
+    assert_eq!(
+        found_by_table(&results[0]),
+        (vec![("ntlm", Found::full("hello", &hello_hex))], 1)
+    );
 
-    match &results[1] {
-        HashResult::Lookup { matches, .. } => assert_eq!(
-            matches.len(),
-            0,
-            "poisoned entry must yield no matches, not a bogus plaintext"
-        ),
-        _ => panic!("expected an empty Lookup for the poisoned entry"),
-    }
+    // A word the algorithm cannot hash is neither returned nor counted.
+    assert_eq!(
+        found_by_table(&results[1]),
+        (Vec::new(), 0),
+        "poisoned entry must yield no matches, not a bogus plaintext"
+    );
 
     match &results[2] {
         HashResult::InvalidFormat { input } => assert_eq!(input, "notahash"),
@@ -648,55 +605,6 @@ fn test_empty_word_in_wordlist_cracks_to_empty_plaintext() {
 /// SHA-256("apple"), which the prefix tests truncate.
 const SHA256_OF_APPLE: &str = "3a7bd3e2360a3d29eea436fcfb7e44c735d117c42d1c1835420b6b9942dd4f1b";
 
-/// A match reduced to the fields these tests pin down, so a whole result is compared
-/// with one `assert_eq!` and a failure prints all of it.
-#[derive(Debug, PartialEq)]
-struct Found {
-    plaintext: String,
-    is_full: bool,
-    recomputed_hash: String,
-}
-
-impl Found {
-    fn full(plaintext: &str, recomputed_hash: &str) -> Self {
-        Self {
-            plaintext: plaintext.to_string(),
-            is_full: true,
-            recomputed_hash: recomputed_hash.to_string(),
-        }
-    }
-
-    fn partial(plaintext: &str, recomputed_hash: &str) -> Self {
-        Self {
-            plaintext: plaintext.to_string(),
-            is_full: false,
-            recomputed_hash: recomputed_hash.to_string(),
-        }
-    }
-
-    fn from_match(lookup_match: &LookupMatch) -> Self {
-        Self {
-            plaintext: lookup_match.plaintext_lossy().into_owned(),
-            is_full: lookup_match.is_full(),
-            recomputed_hash: hex::encode(lookup_match.recomputed_hash()),
-        }
-    }
-}
-
-fn found_in(matches: &[LookupMatch]) -> Vec<Found> {
-    matches.iter().map(Found::from_match).collect()
-}
-
-/// A sorted index over the fixture, opened for lookup. The index file is returned too,
-/// so it outlives the table built on it.
-fn fixture_table(algorithm: &'static dyn HashAlgorithm) -> (NamedTempFile, LookupTable) {
-    let index = build_sort_verify(algorithm);
-    let table = IndexFile::open(index.path())
-        .into_lookup_table(algorithm, &test_words_path())
-        .expect("open");
-    (index, table)
-}
-
 /// A sorted index over an arbitrary wordlist.
 fn build_sorted_index(algorithm: &dyn HashAlgorithm, wordlist: &std::path::Path) -> NamedTempFile {
     let index_file = NamedTempFile::new().expect("temp file");
@@ -728,6 +636,27 @@ fn sha256_32_bit_prefix_finds_the_word() {
 
     let matches = table.lookup(&SHA256_OF_APPLE[..8]).expect("lookup");
 
+    assert_eq!(
+        found_in(&matches),
+        vec![Found::partial("apple", SHA256_OF_APPLE)]
+    );
+}
+
+/// Hex is case-insensitive: an uppercase digest or prefix finds what the lowercase one
+/// does, and the digest shown is the word's own, in lowercase. CrackStation passes
+/// submissions through as typed.
+#[test]
+fn an_uppercase_query_finds_what_the_lowercase_one_does() {
+    let (_index, table) = fixture_table(SHA256);
+    let uppercase = SHA256_OF_APPLE.to_uppercase();
+
+    let matches = table.lookup(&uppercase).expect("lookup");
+    assert_eq!(
+        found_in(&matches),
+        vec![Found::full("apple", SHA256_OF_APPLE)]
+    );
+
+    let matches = table.lookup(&uppercase[..16]).expect("lookup");
     assert_eq!(
         found_in(&matches),
         vec![Found::partial("apple", SHA256_OF_APPLE)]
@@ -1181,24 +1110,14 @@ fn a_four_byte_query_is_looked_up_as_a_whole_digest_and_as_a_prefix() {
     let results = oracle.crack(&[query], false).expect("crack");
 
     assert_eq!(results.len(), 1);
-    let HashResult::Lookup {
-        matches,
-        total_matches,
-        ..
-    } = &results[0]
-    else {
-        panic!("a four-byte query must be looked up, not rejected as InvalidFormat");
-    };
-    let found: Vec<(&str, Found)> = matches
-        .iter()
-        .map(|m| (m.table_label, Found::from_match(&m.lookup_match)))
-        .collect();
     assert_eq!(
-        found,
-        vec![
-            ("sha256", Found::partial("apple", SHA256_OF_APPLE)),
-            ("crc32b", Found::full(crc32b_twin_of_apple, query)),
-        ]
+        found_by_table(&results[0]),
+        (
+            vec![
+                ("sha256", Found::partial("apple", SHA256_OF_APPLE)),
+                ("crc32b", Found::full(crc32b_twin_of_apple, query)),
+            ],
+            2
+        )
     );
-    assert_eq!(*total_matches, 2);
 }

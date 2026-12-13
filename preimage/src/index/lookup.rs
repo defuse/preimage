@@ -518,7 +518,16 @@ mod tests {
         let index = build_and_sort(&Md5, wordlist.path());
         let table = LookupTable::open(MD5, index.path(), wordlist.path()).expect("open");
 
-        assert!(table.lookup("xyz").is_err());
+        let error_for = |query: &str| match table.lookup(query) {
+            Ok(_) => panic!("{query:?} must be refused"),
+            Err(err) => format!("{err:#}"),
+        };
+        assert_eq!(error_for("xyz"), "hash hex string has odd length");
+        // Long enough and even, so only the hex decoding can refuse it.
+        assert_eq!(
+            error_for("zzzzzzzzzzzzzzzz"),
+            "Invalid character 'z' at position 0"
+        );
         assert!(table.lookup("5d4140").is_err()); // too short
     }
 
