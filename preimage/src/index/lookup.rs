@@ -1,5 +1,6 @@
 use std::fs::File;
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
@@ -262,12 +263,8 @@ impl LookupTable {
     /// answer where a reader looks for it.
     pub fn lookup_limited(&self, hash_hex: &str, limit: usize) -> Result<LookupOutcome> {
         let query = parse_hash_hex(hash_hex)?;
-        let key = &query[..query.len().min(HASH_PREFIX_LEN)];
-
-        // The index is sorted, so the entries starting with the key are contiguous and
-        // begin at the first entry not below it.
-        let first = self.first_entry_at_or_after(key);
-        if !self.entry_starts_with(first, key) {
+        let entries = self.entries_starting_with(&query[..query.len().min(HASH_PREFIX_LEN)]);
+        if entries.is_empty() {
             return Ok(LookupOutcome::default());
         }
 
@@ -279,7 +276,7 @@ impl LookupTable {
         let mut total_matches: usize = 0;
         let mut dict_file = File::open(&self.dict_path)?;
 
-        for index in (first..).take_while(|&index| self.entry_starts_with(index, key)) {
+        for index in entries {
             let word = read_word_at(&mut dict_file, self.get_entry_position(index))?;
 
             // Neither a word the algorithm rejects nor one whose digest misses the query
@@ -325,6 +322,17 @@ impl LookupTable {
         })
     }
 
+    /// The entries whose stored prefix starts with `key`. The index is sorted, so they
+    /// are contiguous, beginning at the first entry not below the key.
+    fn entries_starting_with(&self, key: &[u8]) -> Range<u64> {
+        let first = self.first_entry_at_or_after(key);
+        let mut end = first;
+        while end < self.entry_count && self.get_entry_prefix(end).starts_with(key) {
+            end += 1;
+        }
+        first..end
+    }
+
     /// The first entry whose stored prefix, compared over `key.len()` bytes, is not
     /// below `key` -- or `entry_count` if every entry is below it.
     fn first_entry_at_or_after(&self, key: &[u8]) -> u64 {
@@ -338,11 +346,6 @@ impl LookupTable {
             }
         }
         low
-    }
-
-    /// Whether `index` is an entry, and its stored prefix starts with `key`.
-    fn entry_starts_with(&self, index: u64, key: &[u8]) -> bool {
-        index < self.entry_count && self.get_entry_prefix(index).starts_with(key)
     }
 
     /// Read the 8-byte hash prefix of an entry directly from the mmap.
@@ -752,8 +755,10 @@ mod tests {
         (index, dictionary, table)
     }
 
+    /// Where each key's entries start and end. An empty range still says where the key
+    /// would go, which pins the lower-bound search on its own.
     #[test]
-    fn first_entry_at_or_after_finds_where_a_key_starts() {
+    fn entries_starting_with_a_key_are_found_from_first_to_last() {
         let (_index, _dictionary, table) = table_with_prefixes(&[
             "1111111111111111",
             "2222222200000000",
@@ -764,27 +769,28 @@ mod tests {
         ]);
 
         for (key, expected) in [
-            ("00000000", 0),         // below every entry
-            ("11111111", 0),         // the first entry, by a short key
-            ("1111111111111111", 0), // the first entry, by its whole prefix
-            ("1111111111111112", 1), // between two entries
-            ("22222222", 1),         // a short key spanning three stored prefixes
-            ("2222222211111111", 2), // the first of two identical entries
-            ("2222222211111112", 4), // just past them
-            ("22222223", 4),         // a short key whose range is one entry
-            ("eeeeeeeeeeeeeeee", 5), // the last entry
-            ("ffffffff", 6),         // above every entry: one past the end
+            ("00000000", 0..0),         // below every entry
+            ("11111111", 0..1),         // the first entry, by a short key
+            ("1111111111111111", 0..1), // the first entry, by its whole prefix
+            ("1111111111111112", 1..1), // between two entries
+            ("22222222", 1..4),         // a short key spanning three stored prefixes
+            ("2222222211111111", 2..4), // two identical entries
+            ("2222222211111112", 4..4), // just past them
+            ("22222223", 4..5),         // a short key selecting one entry
+            ("eeeeeeee", 5..6),         // the last entry, by a short key
+            ("eeeeeeeeeeeeeeee", 5..6), // the last entry, by its whole prefix
+            ("ffffffff", 6..6),         // above every entry: one past the end
         ] {
             let key_bytes = hex::decode(key).expect("hex");
-            assert_eq!(table.first_entry_at_or_after(&key_bytes), expected, "{key}");
+            assert_eq!(table.entries_starting_with(&key_bytes), expected, "{key}");
         }
     }
 
     #[test]
-    fn first_entry_at_or_after_in_an_empty_index_is_zero() {
+    fn entries_starting_with_any_key_in_an_empty_index_are_none() {
         let (_index, _dictionary, table) = table_with_prefixes(&[]);
 
-        assert_eq!(table.first_entry_at_or_after(&[0x12, 0x34, 0x56, 0x78]), 0);
+        assert_eq!(table.entries_starting_with(&[0x12, 0x34, 0x56, 0x78]), 0..0);
     }
 
     #[test]
