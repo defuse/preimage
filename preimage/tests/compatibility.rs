@@ -2,8 +2,9 @@ use std::path::PathBuf;
 
 use preimage::PreimageOracle;
 use preimage::{
-    HashAlgorithm, HashResult, IndexFile, Lm, LookupMatch, Md5, Md5Md5, MySql41, Ntlm, Sha1,
-    Sha256, Whirlpool, LM, MD5, MD5MD5, MYSQL41, NTLM, SHA1, SHA256, WHIRLPOOL,
+    HashAlgorithm, HashResult, IndexFile, Lm, LookupMatch, LookupTable, Md5, Md5Md5, MySql41, Ntlm,
+    Sha1, Sha256, Whirlpool, ADLER32, CRC32, CRC32B, CRC32C, FNV132, FNV1A32, JOAAT, LM, MD5,
+    MD5MD5, MYSQL41, NTLM, SHA1, SHA256, WHIRLPOOL,
 };
 use tempfile::NamedTempFile;
 
@@ -615,4 +616,243 @@ fn test_empty_word_in_wordlist_cracks_to_empty_plaintext() {
         assert_eq!(matches[0].plaintext(), b"", "plaintext must be the empty word");
         assert!(matches[0].is_full(), "must be a full match, not a prefix match");
     }
+}
+
+// ============================================================
+// Short queries: hash prefixes and complete short digests
+// ============================================================
+//
+// A query does not have to be a whole digest. A truncated hash finds every word whose
+// digest starts with it, and the CLI prints the full recomputed digest beside each
+// one. Such a hit is reported as partial: the query confirms only the bytes it gave.
+//
+// The shortest query accepted is four bytes (eight hex characters). That is the length
+// of the shortest digests `allthehashes` provides -- Adler-32, the CRC-32 variants, the
+// 32-bit FNVs and Joaat -- so those can be looked up whole (issue #3), and it is short
+// enough that a 32-bit prefix of a longer hash is usable. A floor is still needed: a one-
+// or two-byte query would select a large fraction of the index.
+//
+// A four-byte query is ambiguous. It is both a complete CRC-32 and the first four bytes
+// of a SHA-256, and nothing in the input says which, so it is looked up as both.
+
+/// SHA-256("apple"), which the prefix tests truncate.
+const SHA256_OF_APPLE: &str = "3a7bd3e2360a3d29eea436fcfb7e44c735d117c42d1c1835420b6b9942dd4f1b";
+
+/// A match reduced to the fields these tests pin down, so a whole result is compared
+/// with one `assert_eq!` and a failure prints all of it.
+#[derive(Debug, PartialEq)]
+struct Found {
+    plaintext: String,
+    is_full: bool,
+    recomputed_hash: String,
+}
+
+impl Found {
+    fn full(plaintext: &str, recomputed_hash: &str) -> Self {
+        Self {
+            plaintext: plaintext.to_string(),
+            is_full: true,
+            recomputed_hash: recomputed_hash.to_string(),
+        }
+    }
+
+    fn partial(plaintext: &str, recomputed_hash: &str) -> Self {
+        Self {
+            plaintext: plaintext.to_string(),
+            is_full: false,
+            recomputed_hash: recomputed_hash.to_string(),
+        }
+    }
+
+    fn from_match(lookup_match: &LookupMatch) -> Self {
+        Self {
+            plaintext: lookup_match.plaintext_lossy().into_owned(),
+            is_full: lookup_match.is_full(),
+            recomputed_hash: hex::encode(lookup_match.recomputed_hash()),
+        }
+    }
+}
+
+fn found_in(matches: &[LookupMatch]) -> Vec<Found> {
+    matches.iter().map(Found::from_match).collect()
+}
+
+/// A sorted index over the fixture, opened for lookup. The index file is returned too,
+/// so it outlives the table built on it.
+fn fixture_table(algorithm: &'static dyn HashAlgorithm) -> (NamedTempFile, LookupTable) {
+    let index = build_sort_verify(algorithm);
+    let table = IndexFile::open(index.path())
+        .into_lookup_table(algorithm, &test_words_path())
+        .expect("open");
+    (index, table)
+}
+
+/// A sorted index over an arbitrary wordlist.
+fn build_sorted_index(algorithm: &dyn HashAlgorithm, wordlist: &std::path::Path) -> NamedTempFile {
+    let index_file = NamedTempFile::new().expect("temp file");
+    let index = IndexFile::build(algorithm, wordlist, index_file.path(), None).expect("build");
+    index.sort(1024 * 1024, None).expect("sort");
+    index_file
+}
+
+/// Eight bytes is exactly what the index stores per entry, so the search key is the
+/// query itself. The other 24 bytes are unconfirmed, so the hit is partial.
+#[test]
+fn sha256_64_bit_prefix_finds_the_word() {
+    let (_index, table) = fixture_table(SHA256);
+
+    let matches = table.lookup(&SHA256_OF_APPLE[..16]).expect("lookup");
+
+    assert_eq!(
+        found_in(&matches),
+        vec![Found::partial("apple", SHA256_OF_APPLE)]
+    );
+}
+
+/// Four bytes is shorter than the stored prefix, so finding it means searching for
+/// every entry that starts with the query -- zero-padding it to eight bytes would look
+/// for a digest beginning `3a7bd3e200000000`, which "apple" does not have.
+#[test]
+fn sha256_32_bit_prefix_finds_the_word() {
+    let (_index, table) = fixture_table(SHA256);
+
+    let matches = table.lookup(&SHA256_OF_APPLE[..8]).expect("lookup");
+
+    assert_eq!(
+        found_in(&matches),
+        vec![Found::partial("apple", SHA256_OF_APPLE)]
+    );
+}
+
+/// Three bytes is under the floor, even though this query would match: SHA-256("apple")
+/// does start `3a7bd3`.
+#[test]
+fn a_query_shorter_than_four_bytes_is_refused() {
+    let (_index, table) = fixture_table(SHA256);
+
+    let Err(err) = table.lookup(&SHA256_OF_APPLE[..6]) else {
+        panic!("a three-byte query must be refused");
+    };
+
+    assert_eq!(
+        format!("{err:#}"),
+        "hash hex string too short (need at least 8 hex chars, got 6)"
+    );
+}
+
+/// The whole digest of a four-byte algorithm is a full match: every byte of it was
+/// given and every byte agrees. The expected digest is written out rather than
+/// computed, so the test also says what a user would actually paste.
+fn assert_complete_short_digest_is_a_full_match(
+    algorithm: &'static dyn HashAlgorithm,
+    digest_of_apple: &str,
+) {
+    assert_eq!(
+        hex::encode(algorithm.hash(b"apple").expect("hash")),
+        digest_of_apple,
+        "test premise: {}(\"apple\")",
+        algorithm.name()
+    );
+    let (_index, table) = fixture_table(algorithm);
+
+    let matches = table.lookup(digest_of_apple).expect("lookup");
+
+    assert_eq!(
+        found_in(&matches),
+        vec![Found::full("apple", digest_of_apple)],
+        "{}",
+        algorithm.name()
+    );
+}
+
+#[test]
+fn complete_adler32_digest_is_a_full_match() {
+    assert_complete_short_digest_is_a_full_match(ADLER32, "06370213");
+}
+
+#[test]
+fn complete_crc32_digest_is_a_full_match() {
+    assert_complete_short_digest_is_a_full_match(CRC32, "2536fe7d");
+}
+
+#[test]
+fn complete_crc32b_digest_is_a_full_match() {
+    assert_complete_short_digest_is_a_full_match(CRC32B, "a92ed050");
+}
+
+#[test]
+fn complete_crc32c_digest_is_a_full_match() {
+    assert_complete_short_digest_is_a_full_match(CRC32C, "95cb3a6a");
+}
+
+#[test]
+fn complete_fnv132_digest_is_a_full_match() {
+    assert_complete_short_digest_is_a_full_match(FNV132, "04010657");
+}
+
+#[test]
+fn complete_fnv1a32_digest_is_a_full_match() {
+    assert_complete_short_digest_is_a_full_match(FNV1A32, "10bc2abf");
+}
+
+#[test]
+fn complete_joaat_digest_is_a_full_match() {
+    assert_complete_short_digest_is_a_full_match(JOAAT, "88f08ef3");
+}
+
+/// One four-byte query, two genuine answers: the complete CRC-32 of one word and the
+/// first four bytes of the SHA-256 of another. Both must come back.
+///
+/// The second word was made for this: CRC-32 is affine over GF(2), so the last four
+/// bytes of a word can be solved for to give any CRC wanted. Its crc32b is the first
+/// four bytes of SHA-256("apple"), and its own SHA-256 starts `f3ce8f90`.
+#[test]
+fn a_four_byte_query_is_looked_up_as_a_whole_digest_and_as_a_prefix() {
+    use std::io::Write;
+
+    let crc32b_twin_of_apple = "crc32b-collides-4-:9?C";
+    let query = &SHA256_OF_APPLE[..8];
+    assert_eq!(
+        hex::encode(CRC32B.hash(crc32b_twin_of_apple.as_bytes()).expect("hash")),
+        query,
+        "test premise: the constructed word's crc32b is SHA-256(\"apple\")'s first four bytes"
+    );
+
+    let mut words = NamedTempFile::new().expect("temp file");
+    writeln!(words, "apple\n{crc32b_twin_of_apple}").expect("write");
+    words.flush().expect("flush");
+    let sha256_index = build_sorted_index(&Sha256, words.path());
+    let crc32b_index = build_sorted_index(CRC32B, words.path());
+
+    let mut oracle = PreimageOracle::new();
+    oracle
+        .register("sha256", SHA256, sha256_index.path(), words.path())
+        .expect("register sha256");
+    oracle
+        .register("crc32b", CRC32B, crc32b_index.path(), words.path())
+        .expect("register crc32b");
+
+    let results = oracle.crack(&[query], false).expect("crack");
+
+    assert_eq!(results.len(), 1);
+    let HashResult::Lookup {
+        matches,
+        total_matches,
+        ..
+    } = &results[0]
+    else {
+        panic!("a four-byte query must be looked up, not rejected as InvalidFormat");
+    };
+    let found: Vec<(&str, Found)> = matches
+        .iter()
+        .map(|m| (m.table_label, Found::from_match(&m.lookup_match)))
+        .collect();
+    assert_eq!(
+        found,
+        vec![
+            ("sha256", Found::partial("apple", SHA256_OF_APPLE)),
+            ("crc32b", Found::full(crc32b_twin_of_apple, query)),
+        ]
+    );
+    assert_eq!(*total_matches, 2);
 }
