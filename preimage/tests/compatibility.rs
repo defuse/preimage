@@ -625,12 +625,15 @@ fn test_empty_word_in_wordlist_cracks_to_empty_plaintext() {
 // A query does not have to be a whole digest. Against any one table, a word is:
 //
 // * a full match when the query is the word's whole digest;
-// * a partial match when the query is not its whole digest but agrees with it on every
-//   byte the index compares -- the first eight, or all of the query if it is shorter.
-//   For a truncated hash that means the query is a prefix of the digest, and the CLI
-//   prints the full digest beside the word. For a full-length query it means a near
-//   miss sharing the first eight bytes, which LM's independent halves make common;
-// * no match when the query is longer than the table's digest, since it cannot be one.
+// * a partial match when the query is a prefix of the word's digest, of any length from
+//   the floor to one byte short of the whole. The CLI prints the full digest beside it;
+// * also a partial match -- a near miss -- when the query agrees with the first eight
+//   bytes of the digest, which are what the index stores, and differs after them. LM's
+//   independent halves make these common: they reveal the first half of a password
+//   whose second half is not in the dictionary;
+// * no match otherwise: when the query differs from the digest within its first eight
+//   bytes, or is longer than the digest. A query is never trimmed to fit, not even of
+//   the zeros the index pads short digests with.
 //
 // The shortest query accepted is four bytes (eight hex characters). That is the length
 // of the shortest digests `allthehashes` provides -- Adler-32, the CRC-32 variants, the
@@ -862,8 +865,12 @@ const IN_THE_PREFIX_RANGE: [(&str, &str); 3] = [
 const ABOVE_THE_PREFIX_RANGE: &str = "prefix-range-24133534"; // 0643f3e4...
 const SHARED_PREFIX: &str = "0643f3e2";
 
-/// A SHA-256 table over `words`, written one per line in the order given.
-fn sha256_table_over(words: &[&str]) -> (NamedTempFile, NamedTempFile, LookupTable) {
+/// A table over `words`, written one per line in the order given. The wordlist and
+/// index files are returned too, so they outlive the table built on them.
+fn table_over(
+    algorithm: &'static dyn HashAlgorithm,
+    words: &[&str],
+) -> (NamedTempFile, NamedTempFile, LookupTable) {
     use std::io::Write;
 
     let mut wordlist = NamedTempFile::new().expect("temp file");
@@ -871,9 +878,9 @@ fn sha256_table_over(words: &[&str]) -> (NamedTempFile, NamedTempFile, LookupTab
         writeln!(wordlist, "{word}").expect("write");
     }
     wordlist.flush().expect("flush");
-    let index = build_sorted_index(&Sha256, wordlist.path());
+    let index = build_sorted_index(algorithm, wordlist.path());
     let table = IndexFile::open(index.path())
-        .into_lookup_table(SHA256, wordlist.path())
+        .into_lookup_table(algorithm, wordlist.path())
         .expect("open");
     (wordlist, index, table)
 }
@@ -926,13 +933,16 @@ fn a_32_bit_prefix_finds_every_word_that_starts_with_it_and_no_others() {
     );
 
     // Scrambled, so the wordlist's order is not the index's.
-    let (_wordlist, _index, table) = sha256_table_over(&[
-        IN_THE_PREFIX_RANGE[2].0,
-        ABOVE_THE_PREFIX_RANGE,
-        IN_THE_PREFIX_RANGE[0].0,
-        BELOW_THE_PREFIX_RANGE,
-        IN_THE_PREFIX_RANGE[1].0,
-    ]);
+    let (_wordlist, _index, table) = table_over(
+        SHA256,
+        &[
+            IN_THE_PREFIX_RANGE[2].0,
+            ABOVE_THE_PREFIX_RANGE,
+            IN_THE_PREFIX_RANGE[0].0,
+            BELOW_THE_PREFIX_RANGE,
+            IN_THE_PREFIX_RANGE[1].0,
+        ],
+    );
 
     let matches = table.lookup(SHARED_PREFIX).expect("lookup");
     assert_eq!(sorted(found_in(&matches)), in_the_prefix_range_found());
@@ -950,7 +960,7 @@ fn a_32_bit_prefix_finds_every_word_that_starts_with_it_and_no_others() {
 #[test]
 fn a_32_bit_prefix_range_that_is_the_whole_index_is_found_whole() {
     let words: Vec<&str> = IN_THE_PREFIX_RANGE.iter().map(|(word, _)| *word).collect();
-    let (_wordlist, _index, table) = sha256_table_over(&words);
+    let (_wordlist, _index, table) = table_over(SHA256, &words);
 
     let matches = table.lookup(SHARED_PREFIX).expect("lookup");
 
@@ -961,13 +971,16 @@ fn a_32_bit_prefix_range_that_is_the_whole_index_is_found_whole() {
 /// and the total still counts the whole range.
 #[test]
 fn a_prefix_range_larger_than_the_limit_is_capped_and_counted() {
-    let (_wordlist, _index, table) = sha256_table_over(&[
-        IN_THE_PREFIX_RANGE[0].0,
-        IN_THE_PREFIX_RANGE[1].0,
-        IN_THE_PREFIX_RANGE[2].0,
-        BELOW_THE_PREFIX_RANGE,
-        ABOVE_THE_PREFIX_RANGE,
-    ]);
+    let (_wordlist, _index, table) = table_over(
+        SHA256,
+        &[
+            IN_THE_PREFIX_RANGE[0].0,
+            IN_THE_PREFIX_RANGE[1].0,
+            IN_THE_PREFIX_RANGE[2].0,
+            BELOW_THE_PREFIX_RANGE,
+            ABOVE_THE_PREFIX_RANGE,
+        ],
+    );
 
     let outcome = table.lookup_limited(SHARED_PREFIX, 2).expect("lookup");
 
@@ -996,9 +1009,11 @@ fn a_four_byte_query_beyond_either_end_of_the_index_finds_nothing() {
     }
 }
 
-/// The index stores a four-byte digest zero-padded to eight bytes. A query that is the
-/// digest followed by zeros finds that entry by its stored bytes, but it is not the
-/// digest -- and a query longer than a SHA-256 is not a SHA-256 either.
+/// A query longer than the digest is never trimmed to fit. The index stores a four-byte
+/// digest zero-padded to eight bytes, so the digest followed by zeros finds its entry by
+/// the stored bytes -- but it is not the digest. Nor is an eight-byte digest with a byte
+/// appended, though its first eight bytes are exactly what is stored, nor a SHA-256
+/// with one appended.
 #[test]
 fn a_query_longer_than_the_digest_matches_nothing() {
     let (_crc32b_index, crc32b_table) = fixture_table(CRC32B);
@@ -1006,6 +1021,10 @@ fn a_query_longer_than_the_digest_matches_nothing() {
         let matches = crc32b_table.lookup(query).expect("lookup");
         assert_eq!(found_in(&matches), Vec::<Found>::new(), "crc32b, {query}");
     }
+
+    let (_fnv164_index, fnv164_table) = fixture_table(FNV164);
+    let matches = fnv164_table.lookup("a5020ec51c34721700").expect("lookup");
+    assert_eq!(found_in(&matches), Vec::<Found>::new(), "fnv164");
 
     let (_sha256_index, sha256_table) = fixture_table(SHA256);
     let matches = sha256_table
@@ -1032,6 +1051,85 @@ fn a_query_that_agrees_on_the_first_8_bytes_and_then_differs_is_partial() {
             vec![Found::partial("apple", SHA256_OF_APPLE)],
             "{query}"
         );
+    }
+}
+
+/// LM hashes each half of a password separately and the index stores the first, so
+/// every word sharing a password's first seven characters, case-insensitively, shares
+/// its first eight bytes. When the password itself is not in the dictionary, those near
+/// misses crack its first half. This is what the near-miss rule is kept for.
+#[test]
+fn an_lm_hash_is_half_cracked_by_words_sharing_its_first_seven_characters() {
+    // LM("PASSWORD") is the well-known e52cac67419a9a22 4a3b108f3fa6cb6d, and its first
+    // half is the hash of "PASSWOR".
+    const LM_HALF_OF_PASSWOR: &str = "e52cac67419a9a22";
+    let not_in_the_dictionary = "PassWordXYZ";
+    let sharing_the_first_seven = ["password1", "PASSWORDfoo", "Passwor"];
+    let sharing_only_six = "passwo";
+    let query = hex::encode(Lm.hash(not_in_the_dictionary.as_bytes()).expect("hash"));
+    assert!(
+        query.starts_with(LM_HALF_OF_PASSWOR),
+        "test premise: LM({not_in_the_dictionary:?}) begins with the half of PASSWOR"
+    );
+    for word in sharing_the_first_seven {
+        let digest = hex::encode(Lm.hash(word.as_bytes()).expect("hash"));
+        assert!(
+            digest.starts_with(LM_HALF_OF_PASSWOR) && digest != query,
+            "test premise: LM({word:?}) is a near miss for the query"
+        );
+    }
+
+    let (_wordlist, _index, table) = table_over(
+        LM,
+        &[
+            "apple",
+            sharing_the_first_seven[0],
+            sharing_only_six,
+            sharing_the_first_seven[1],
+            sharing_the_first_seven[2],
+        ],
+    );
+    let half_cracked = sorted(
+        sharing_the_first_seven
+            .iter()
+            .map(|word| Found::partial(word, &hex::encode(Lm.hash(word.as_bytes()).expect("hash"))))
+            .collect(),
+    );
+
+    let matches = table.lookup(&query).expect("lookup");
+    assert_eq!(
+        sorted(found_in(&matches)),
+        half_cracked,
+        "the whole LM hash"
+    );
+
+    // Someone holding only the first half gets the same answer: it is a prefix of each.
+    let matches = table.lookup(LM_HALF_OF_PASSWOR).expect("lookup");
+    assert_eq!(
+        sorted(found_in(&matches)),
+        half_cracked,
+        "the first half alone"
+    );
+}
+
+/// The other side of the near-miss rule: agreement must cover every byte the index
+/// compares. A query that differs from the digest within its first eight bytes is a
+/// miss, however much of the rest agrees.
+#[test]
+fn a_query_that_differs_within_the_first_8_bytes_is_a_miss() {
+    let (_index, table) = fixture_table(SHA256);
+    let four_bytes_with_last_byte_changed = format!("{}e3", &SHA256_OF_APPLE[..6]);
+    let eight_bytes_with_last_byte_changed = format!("{}2a", &SHA256_OF_APPLE[..14]);
+    let full_length_with_eighth_byte_changed =
+        format!("{}2a{}", &SHA256_OF_APPLE[..14], &SHA256_OF_APPLE[16..]);
+
+    for query in [
+        four_bytes_with_last_byte_changed,
+        eight_bytes_with_last_byte_changed,
+        full_length_with_eighth_byte_changed,
+    ] {
+        let matches = table.lookup(&query).expect("lookup");
+        assert_eq!(found_in(&matches), Vec::<Found>::new(), "{query}");
     }
 }
 
