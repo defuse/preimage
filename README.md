@@ -28,10 +28,22 @@ A wordlist is arbitrary bytes separated by `\n`. For each word, `preimage` recor
 ```
 
 The index is then sorted by hash prefix. To look a hash up, binary search the index
-for its first 8 bytes, seek to each matching position in the wordlist, and read the
-word. Because only a prefix is stored, a hit is a *candidate*: the word is re-hashed
-to confirm it. That re-hash is also what distinguishes a full match from a prefix
-match when you only have a truncated hash.
+for the entries whose stored 8 bytes start with the hash's first 8 bytes (or with all
+of it, if you have fewer), seek to each matching position in the wordlist, and read
+the word. Because only a prefix is stored, a hit is a *candidate*: the word is
+re-hashed, and its digest decides the result.
+
+- **Full match**: the hash is the word's whole digest.
+- **Partial match**: the hash is a truncated prefix of the digest, of at least 4
+  bytes (8 hex characters), or it agrees with the digest's first 8 bytes and differs
+  after them. The second kind is how an LM hash is half-cracked when only the first
+  half of its password is in the wordlist.
+- **Miss**: anything else, including a hash longer than the digest.
+
+Digests shorter than 8 bytes, such as CRC-32, are stored zero-padded and can be
+looked up whole. Nothing in a 4-byte query says whether it is a whole CRC-32 or the
+start of a SHA-256, so the oracle searches every table with it: it can be a full
+match in one and a partial match in another.
 
 Storing a prefix rather than the whole digest is what keeps the index small and the
 format algorithm-independent — a 14-byte entry costs the same whether it indexes MD5
