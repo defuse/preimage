@@ -341,6 +341,10 @@ mod tests {
             panic!("expected Lookup variant for bogus hash");
         };
         assert!(matches.is_empty(), "bogus hash should not match");
+        let HashResult::Lookup { matches, .. } = &results[2] else {
+            panic!("expected Lookup variant for a hash not in the wordlist");
+        };
+        assert!(matches.is_empty(), "MD5(\"hello\") is not in the wordlist");
     }
 
     #[test]
@@ -359,11 +363,12 @@ mod tests {
                     "xyz",                              // non-hex
                     "abc",                              // too short + odd
                     "1f3870be274f6c49b3e31a0c6728957f", // valid MD5("apple")
+                    "5d4140",                           // even, but too short
                 ],
                 false,
             )
             .expect("crack");
-        assert_eq!(results.len(), 3);
+        assert_eq!(results.len(), 4);
 
         assert!(
             matches!(&results[0], HashResult::InvalidFormat { input } if input == "xyz"),
@@ -374,6 +379,10 @@ mod tests {
             "too-short should be InvalidFormat"
         );
         assert!(has_full_match(&results[2]), "valid hash should be cracked");
+        assert!(
+            matches!(&results[3], HashResult::InvalidFormat { input } if input == "5d4140"),
+            "an even-length hash under the minimum should be InvalidFormat"
+        );
     }
 
     #[test]
